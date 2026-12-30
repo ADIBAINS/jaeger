@@ -60,11 +60,30 @@ func main() {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
 	tracers, shutdown := createTracers(cfg, logger)
-	defer shutdown(context.Background())
-
-	if err := tracegen.Run(cfg, tracers, logger); err != nil {
+	runErr := tracegen.Run(cfg, tracers, logger)
+	if err := errors.Join(runErr, shutdown(context.Background())); err != nil {
 		logger.Fatal("trace generation failed", zap.Error(err))
 	}
+}
+
+// The batch processor reports export errors to the SDK error handler but
+// only returns the exporter's Shutdown error to the caller. It serializes
+// exports and drains the queue before calling Shutdown.
+type recordingExporter struct {
+	sdktrace.SpanExporter
+	firstErr error
+}
+
+func (e *recordingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	err := e.SpanExporter.ExportSpans(ctx, spans)
+	if e.firstErr == nil {
+		e.firstErr = err
+	}
+	return err
+}
+
+func (e *recordingExporter) Shutdown(ctx context.Context) error {
+	return errors.Join(e.firstErr, e.SpanExporter.Shutdown(ctx))
 }
 
 func createTracers(cfg *tracegen.Config, logger *zap.Logger) ([]trace.Tracer, func(context.Context) error) {
@@ -97,7 +116,7 @@ func createTracers(cfg *tracegen.Config, logger *zap.Logger) ([]trace.Tracer, fu
 		}
 
 		opts := []sdktrace.TracerProviderOption{
-			sdktrace.WithBatcher(exp, sdktrace.WithBlocking()),
+			sdktrace.WithBatcher(&recordingExporter{SpanExporter: exp}, sdktrace.WithBlocking()),
 			sdktrace.WithResource(res),
 		}
 		if cfg.Debug {

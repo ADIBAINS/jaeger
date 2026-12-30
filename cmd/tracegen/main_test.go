@@ -5,6 +5,9 @@ package main
 
 import (
 	"context"
+	"flag"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,6 +21,44 @@ import (
 
 func TestMain(m *testing.M) {
 	testutils.VerifyGoLeaks(m)
+}
+
+func TestTracegenExitOnFailedExport(t *testing.T) {
+	if os.Getenv("TRACEGEN_TEST_CHILD") == "1" {
+		flag.CommandLine = flag.NewFlagSet("tracegen", flag.ExitOnError)
+		os.Args = []string{"tracegen", "-trace-exporter", "stdout", "-debug"}
+		main()
+		return
+	}
+
+	// A read-only stdout fails the final batch without a network receiver.
+	readOnly, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	defer readOnly.Close()
+	for _, tc := range []struct {
+		name string
+		out  *os.File
+		want int
+	}{
+		{"success", nil, 0},
+		{"failed export", readOnly, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTracegenExitOnFailedExport$")
+			cmd.Env = append(os.Environ(), "TRACEGEN_TEST_CHILD=1")
+			if tc.out != nil {
+				cmd.Stdout = tc.out
+			}
+			err := cmd.Run()
+			if tc.want == 0 {
+				require.NoError(t, err)
+				return
+			}
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			require.Equal(t, tc.want, exitErr.ExitCode())
+		})
+	}
 }
 
 func TestCreateTracersDebugSampling(t *testing.T) {
